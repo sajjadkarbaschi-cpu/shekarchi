@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths-ignore:
       - 'docs/deals.json'
+      - 'docs/price-history.json'
 permissions:
   contents: write
   pages: write
@@ -17,7 +18,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -27,19 +28,23 @@ jobs:
         with:
           python-version: '3.12'
       - run: python collector.py
+      - name: Check price history (bounded batch)
+        continue-on-error: true
+        run: python price_history.py
       - name: Save snapshot
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/deals.json
+          git add docs/deals.json docs/price-history.json
           if ! git diff --cached --quiet; then
             git commit -m "Refresh deals snapshot"
             git push
           fi
+      - run: python build_site.py
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: docs
+          path: _site
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
