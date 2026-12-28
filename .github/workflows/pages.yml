@@ -9,6 +9,7 @@ on:
       - 'docs/deals.json'
       - 'docs/price-history.json'
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -21,12 +22,16 @@ jobs:
     timeout-minutes: 30
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry_deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Run reliability tests
+        run: python -m unittest discover -s tests -p test_reliability.py
       - run: python collector.py
       - name: Check price history (bounded batch)
         continue-on-error: true
@@ -45,6 +50,34 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+          name: github-pages-${{ github.run_attempt }}
+      - name: Wait for artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: github-pages-${{ github.run_attempt }}
+        run: |
+          for i in {1..9}; do
+            ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq ".artifacts[] | select(.name == \\"$ARTIFACT\\" and .expired == false) | .id" 2>/dev/null || true)
+            if [ -n "$ID" ]; then
+              echo "Artifact ready: $ID"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Pages artifact is not visible"
+          exit 1
       - name: Deploy
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - name: Wait before retry
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 20
+      - name: Retry deployment
+        id: retry_deployment
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse, datetime, http.cookiejar, json, time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, Request
 from urllib.parse import urlencode, urlparse
 
@@ -10,15 +11,40 @@ CAT='https://api.digikala.com/amazing/v1/categories'
 SHELVES=['running_out_incredible_products','lightening_deal_products','fresh_incredible_products','deal_of_the_day_products']
 OPENER=build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
-def get(url, **params):
-    if params: url += '?' + urlencode(params)
-    time.sleep(1.0)
-    req=Request(url, headers={'Accept':'application/json','Referer':SITE+'/incredible-offers/','User-Agent':'DigikalaLocalDashboard/1.0'})
-    with OPENER.open(req, timeout=25) as r:
-        obj=json.load(r)
-    if not isinstance(obj,dict) or obj.get('status',200)!=200 or 'data' not in obj:
-        raise ValueError('پاسخ غیرمنتظره API')
-    return obj['data']
+def get(url, _deadline=None, **params):
+    if params:
+        url += '?' + urlencode(params)
+    req = Request(url, headers={
+        'Accept': 'application/json',
+        'Referer': SITE+'/incredible-offers/',
+        'User-Agent': 'DigikalaLocalDashboard/1.0'
+    })
+    for attempt in range(2):
+        remaining = 20 if _deadline is None else _deadline-time.monotonic()
+        if remaining <= 1:
+            raise TimeoutError('Request budget exhausted')
+        time.sleep(1)
+        try:
+            with OPENER.open(req, timeout=min(9, max(1, remaining-1))) as r:
+                obj = json.load(r)
+            if not isinstance(obj, dict) or obj.get('status', 200) != 200 or 'data' not in obj:
+                raise ValueError('Unexpected API response')
+            return obj['data']
+        except Exception as exc:
+            if isinstance(exc, HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if attempt:
+                raise
+            delay = 2
+            if isinstance(exc, HTTPError) and exc.code == 429:
+                retry = exc.headers.get('Retry-After', '5')
+                delay = int(retry) if retry.isdigit() else 5
+                if delay > 15:
+                    raise
+                delay = max(delay, 5)
+            if _deadline is not None and time.monotonic()+delay+1 >= _deadline:
+                raise
+            time.sleep(delay)
 
 def listing(data):
     d=next((w.get('data') for w in data.get('widgets',[]) if w.get('type')=='vertical_product_listing'),None)
@@ -45,59 +71,160 @@ def card(p, minimum):
     if not isinstance(img,str) or urlparse(img).scheme!='https': img=''
     return dict(id=pid,title=str(p.get('title_fa') or p.get('title') or 'کالا'),discount=discount,now=now//10,old=old//10,image=img,url=f'{SITE}/product/dkp-{pid}/')
 
-def scan(minimum, fetch=get):
-    found={}; inspected=set(); notes=[]; pages=0
-    def collect(products, category_name=None):
-        for p in products:
-            if not isinstance(p,dict): continue
-            pid=number(p.get('id'))
-            if pid: inspected.add(pid)
-            c=card(p,minimum)
-            if c:
-                if pid not in found or c['discount']>found[pid]['discount']:
-                    c['category']=category_name or found.get(pid,{}).get('category','سایر')
-                    found[pid]=c
-                elif category_name: found[pid]['category']=category_name
-    def walk(category=0, category_name=None):
+def scan(minimum, fetch=get, previous=None):
+    found, inspected = {}, set()
+    critical, warnings = [], []
+    pages = 0
+    known = {
+        x['id']: x.get('category', 'سایر')
+        for x in (previous or {}).get('items', [])
+        if isinstance(x, dict) and 'id' in x
+    }
+
+    def call(url, deadline, **params):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Scan budget exhausted')
+        if fetch is get:
+            return fetch(url, _deadline=deadline, **params)
+        return fetch(url, **params)
+
+    def collect(products, category=None, enrich=False):
+        for product in products:
+            pid = number(product.get('id'))
+            if pid > 0:
+                inspected.add(pid)
+            c = card(product, minimum)
+            if not c:
+                continue
+            if enrich:
+                if pid in found and category:
+                    found[pid]['category'] = category
+                continue
+            if pid not in found or c['discount'] > found[pid]['discount']:
+                c['category'] = category or found.get(pid, {}).get('category') or known.get(pid, 'سایر')
+                found[pid] = c
+            elif category:
+                found[pid]['category'] = category
+
+    def walk(deadline, category=0, title=None, enrich=False):
         nonlocal pages
-        page=1; last=None; previous_max=101; ordered=True
-        while True:
-            params={'no_widgets':1,'page':page,'sort':26}
-            if category: params['category_ids']=category
-            d=listing(fetch(BASE,**params)); pager=d['pager']; products=rows(d)
-            current=number(pager.get('current_page')); total=number(pager.get('total_pages')); items=number(pager.get('total_items')); slots=number(pager.get('total_slots')) or 20
-            if current!=page or total<0 or (not products and items>0): raise ValueError(f'صفحه {page} ناقص یا تکراری است')
-            ids=tuple(p.get('id') for p in products)
-            if ids and ids==last: raise ValueError('API صفحه تکراری فرستاد')
-            last=ids; pages+=1; collect(products,category_name)
-            ds=[number((p.get('price') or {}).get('discount_percent')) for p in products]
-            ordered=ordered and d.get('sort',{}).get('default')==26 and bool(ds) and all(0<=v<=100 for v in ds) and ds==sorted(ds,reverse=True) and ds[0]<=previous_max
-            if ds: previous_max=ds[-1]
-            print(f'صفحه {page}/{max(total,1)} | دسته {category or "همه"} | {len(found)} تخفیف',flush=True)
-            if ordered and ds and max(ds)<minimum: return False
-            if page>=max(total,1): return items>total*slots if items else False
-            page+=1
-            if page>500: raise ValueError('تعداد صفحات غیرمنتظره است')
+        seen = set()
+        previous_max = 101
+        ordered = True
+        page = 1
+        while page <= 500:
+            params = {'no_widgets': 1, 'page': page, 'sort': 26}
+            if category:
+                params['category_ids'] = category
+            d = listing(call(BASE, deadline, **params))
+            pager, products = d['pager'], rows(d)
+            current = number(pager.get('current_page'))
+            total = number(pager.get('total_pages'))
+            items = number(pager.get('total_items'))
+            slots = number(pager.get('total_slots')) or 20
+
+            if current != page or total < 0 or (not products and items > 0):
+                raise ValueError('Incomplete page ' + str(page))
+
+            ids = [number(p.get('id')) for p in products]
+            if any(x <= 0 for x in ids) or len(set(ids)) != len(ids) or seen.intersection(ids):
+                raise ValueError('Duplicate or invalid product IDs')
+            seen.update(ids)
+            pages += 1
+            collect(products, title, enrich)
+
+            raw = [(p.get('price') or (p.get('default_variant') or {}).get('price') or {}).get('discount_percent') for p in products]
+            ds = [number(v) for v in raw]
+            valid = all(str(v).isdigit() and 0 <= number(v) <= 100 for v in raw)
+            ordered = ordered and d.get('sort', {}).get('default') == 26 and bool(ds) and valid and ds == sorted(ds, reverse=True) and ds[0] <= previous_max
+            if ds:
+                previous_max = ds[-1]
+
+            print(f'Page {page}/{max(total,1)} category={category} deals={len(found)}', flush=True)
+
+            if ordered and ds and max(ds) < minimum:
+                return False
+            if page >= max(total, 1):
+                return items > total * slots
+            page += 1
+        raise ValueError('Unexpected page count')
+
+    def categories(deadline):
+        data = call(CAT, deadline)
+        if not isinstance(data, list) or not any(isinstance(c, dict) and number(c.get('id')) > 0 for c in data):
+            raise ValueError('Invalid categories')
+        return [c for c in data if isinstance(c, dict) and number(c.get('id')) > 0 and
+                (c.get('max_discount') is None or number(c['max_discount']) >= minimum)]
+
     try:
-        capped=walk()
-        categories=fetch(CAT)
-        if not isinstance(categories,list) or not any(isinstance(c,dict) and number(c.get('id'))>0 for c in categories): raise ValueError('دسته‌بندی‌ها دریافت نشدند')
-        for c in categories:
-            if not isinstance(c,dict): continue
-            cid=number(c.get('id'))
-            if cid and (c.get('max_discount') is None or number(c.get('max_discount'))>=minimum):
-                if walk(cid,str(c.get('title') or cid)): notes.append('سقف صفحات دسته '+str(c.get('title') or cid))
-    except Exception as e:
-        notes.append('فهرست اصلی کامل نشد: '+str(e))
-    for shelf in SHELVES:
+        capped = walk(time.monotonic()+180)
+    except Exception as exc:
+        critical.append('Main listing: ' + str(exc))
+        capped = None
+
+    if capped is True:
+        deadline = time.monotonic()+120
         try:
-            data=fetch(BASE,carousel=shelf)
-            if not isinstance(data,dict) or not isinstance(data.get('data'),dict): raise ValueError('ساختار بخش تغییر کرده')
-            products=data['data'].get('products',[])
-            if not isinstance(products,list): raise ValueError('فهرست نامعتبر')
-            collect(products)
-        except Exception as e: notes.append(shelf+': '+str(e))
-    return sorted(found.values(),key=lambda x:(-x['discount'],x['now'])),len(inspected),pages,notes
+            for c in categories(deadline):
+                if walk(deadline, number(c['id']), str(c.get('title') or c['id'])):
+                    critical.append('Category capped: ' + str(c['id']))
+        except Exception as exc:
+            critical.append('Category coverage: ' + str(exc))
+
+    # Categorization is optional when main coverage is complete.
+    elif capped is False and any(x['category'] == 'سایر' for x in found.values()):
+        deadline = time.monotonic()+45
+        try:
+            for c in categories(deadline):
+                if not any(x['category'] == 'سایر' for x in found.values()):
+                    break
+                walk(deadline, number(c['id']), str(c.get('title') or c['id']), True)
+        except Exception as exc:
+            warnings.append('Category enrichment: ' + str(exc))
+
+    if not critical:
+        deadline = time.monotonic()+45
+        for shelf in SHELVES:
+            try:
+                data = call(BASE, deadline, carousel=shelf)
+                products = data['data']['products']
+                if not isinstance(products, list):
+                    raise ValueError('Invalid shelf products')
+                collect(products)
+            except Exception as exc:
+                warnings.append(shelf + ': ' + str(exc))
+
+    return sorted(found.values(), key=lambda x: (-x['discount'], x['now'])), len(inspected), pages, critical, warnings
+
+
+def choose_snapshot(previous, items, inspected, pages, critical, warnings, stamp):
+    healthy = previous.get('updated_at') and (
+        previous.get('status') in ('ok', 'stale') or previous.get('complete_main') is True
+    )
+    if not items and previous.get('items'):
+        critical = [*critical, 'Unexpected empty result']
+
+    if critical and healthy:
+        return {
+            **previous,
+            'status': 'stale',
+            'attempted_at': stamp,
+            'error': 'دریافت جدید ناقص بود؛ آخرین فهرست سالم نمایش داده می‌شود.'
+        }
+
+    return {
+        'items': items,
+        'inspected': inspected,
+        'pages': pages,
+        'updated_at': stamp if pages else None,
+        'attempted_at': stamp,
+        'complete_main': not critical,
+        'status': 'partial' if critical or warnings else 'ok',
+        'error': (
+            'فهرست اصلی ناقص است؛ احتمال کمبود محصولات وجود دارد.' if critical else
+            'فهرست اصلی به‌روز است؛ بعضی دسته‌بندی‌ها یا بخش‌های فرعی کامل بررسی نشدند.' if warnings else ''
+        )
+    }
 
 
 def main():
@@ -105,17 +232,23 @@ def main():
     parser.add_argument('--probe', action='store_true')
     args = parser.parse_args()
     if args.probe:
-        d=listing(get(BASE,no_widgets=1,page=1,sort=26))
-        print('LIVE',d['pager'],len(rows(d)), 'eligible:',sum(card(p,60) is not None for p in rows(d)))
+        d = listing(get(BASE, no_widgets=1, page=1, sort=26))
+        print('LIVE', d['pager'], len(rows(d)))
         return
-    path=Path(__file__).parent/'docs'/'deals.json'
-    previous=json.loads(path.read_text()) if path.exists() else {}
-    stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    items,inspected,pages,notes=scan(60)
-    if notes and previous.get('updated_at') and previous.get('status') in ('ok','stale'):
-        output={**previous,'status':'stale','attempted_at':stamp,'error':'آخرین دریافت کامل نشد؛ اطلاعات آخرین اجرای موفق نمایش داده می‌شود.'}
-    else:
-        output={'items':items,'inspected':inspected,'pages':pages,'updated_at':stamp if pages else None,'attempted_at':stamp,'status':'partial' if notes else 'ok','error':'دریافت ناقص است؛ ممکن است برخی محصولات نمایش داده نشوند.' if notes else ''}
-    path.write_text(json.dumps(output,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
-    print('Snapshot:',output['status'],len(output.get('items',[])))
-if __name__=='__main__': main()
+
+    path = Path(__file__).parent/'docs'/'deals.json'
+    previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    items, inspected, pages, critical, warnings = scan(60, previous=previous)
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    output = choose_snapshot(previous, items, inspected, pages, critical, warnings, stamp)
+
+    for note in critical + warnings:
+        print('Warning:', note, flush=True)
+
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(output, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    tmp.replace(path)
+    print('Snapshot:', output['status'], len(output.get('items', [])), flush=True)
+
+if __name__ == '__main__':
+    main()

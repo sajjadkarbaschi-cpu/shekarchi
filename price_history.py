@@ -21,51 +21,80 @@ def utcnow():
 
 def age_hours(stamp, now):
     try:
-        return max(0, (now-dt.datetime.fromisoformat(stamp)).total_seconds()/3600)
+        age = (now-dt.datetime.fromisoformat(stamp)).total_seconds()/3600
+        return age if age >= 0 else float('inf')
     except (ValueError,TypeError):
         return float('inf')
+
+def jalali_day(day):
+    gy, gm, gd = day.year, day.month, day.day
+    offsets = (0,31,59,90,120,151,181,212,243,273,304,334)
+    gy2 = gy+1 if gm > 2 else gy
+    n = 355666 + 365*gy + (gy2+3)//4 - (gy2+99)//100 + (gy2+399)//400 + gd + offsets[gm-1]
+    jy = -1595 + 33*(n//12053)
+    n %= 12053
+    jy += 4*(n//1461)
+    n %= 1461
+    if n > 365:
+        jy += (n-1)//365
+        n = (n-1)%365
+    jm, jd = (1+n//31, 1+n%31) if n < 186 else (7+(n-186)//30, 1+(n-186)%30)
+    return f'{jy:04d}/{jm:02d}/{jd:02d}'
+
 
 def summarize(data, now=None):
     now = now or utcnow()
     today = dt.date.fromisoformat(data['today'])
-    if abs((now.date()-today).days)>2:
-        raise ValueError('chart date is stale')
+    if abs((now.date()-today).days) > 1:
+        raise ValueError('Chart date is stale or future')
+    days = [today-dt.timedelta(days=i) for i in range(1,31)]
+    accepted = {d.strftime('%Y/%m/%d'): d for d in days}
+    accepted.update({jalali_day(d): d for d in days})
     charts = data.get('price_chart')
-    if not isinstance(charts,list):
-        raise ValueError('chart schema changed')
+    if not isinstance(charts, list):
+        raise ValueError('Invalid chart schema')
     summaries = []
+
     for series in charts:
-        observations = {}
+        observations, conflicts = {}, set()
         for point in series.get('history', []):
-            if not isinstance(point,dict) or point.get('is_marketable') is not True:
+            if not isinstance(point, dict) or point.get('is_marketable') is not True:
                 continue
-            day = str(point.get('day',''))
-            price = number(point.get('selling_price'))
-            if re.fullmatch(r'\d{4}/\d{2}/\d{2}',day) and price >= 10:
-                observations[day] = price
-        samples = [v for _,v in sorted(observations.items())[-30:]]
+            day = accepted.get(str(point.get('day', '')).replace('-', '/'))
+            raw = point.get('selling_price')
+            if day is None or not str(raw).isdigit() or number(raw) < 10:
+                continue
+            price = number(raw)
+            if day in observations and observations[day] != price:
+                conflicts.add(day)
+            observations[day] = price
+
+        samples = [v for k,v in observations.items() if k not in conflicts]
         if len(samples) >= 14:
             summaries.append({
-                'days':len(samples),
-                'median':round(statistics.median(samples)/10),
-                'min':min(samples)//10,
-                'title':str(series.get('title') or '')[:80],
+                'days': len(samples),
+                'median': round(statistics.median(samples)/10),
+                'min': min(samples)//10,
+                'title': str(series.get('title') or '')[:80]
             })
-    if not charts or len(summaries)!=len(charts):
-        return {'status':'insufficient','series_count':len(charts),'chart_date':today.isoformat()}
-    # Multiple color/size series are not assumed to be the same offer. An
-    # approximate conservative baseline uses the smallest typical price,
-    # but is not eligible for the "meaningful drop" filter.
-    baseline=min(summaries,key=lambda s:s['median'])
-    return {'status':'ok','series_count':len(charts),'chart_date':today.isoformat(),
-            'median':baseline['median'],'min':min(s['min'] for s in summaries),
-            'days':baseline['days'],'variant':baseline['title']}
+
+    base = {'schema': 2, 'series_count': len(charts), 'chart_date': today.isoformat()}
+    if not charts or len(summaries) != len(charts):
+        return {**base, 'status': 'insufficient'}
+
+    best = min(summaries, key=lambda x: x['median'])
+    return {**base, 'status': 'ok', 'median': best['median'],
+            'min': min(x['min'] for x in summaries),
+            'days': best['days'], 'variant': best['title']}
+
 
 def load_entries():
     try:
         obj=json.loads(HISTORY_FILE.read_text(encoding='utf-8'))
-        return obj.get('entries',{}) if isinstance(obj,dict) else {}
-    except (OSError,ValueError):
+        if not isinstance(obj, dict) or not isinstance(obj.get('entries'), dict):
+            raise ValueError('Invalid history cache')
+        return obj['entries']
+    except FileNotFoundError:
         return {}
 
 def save_entries(entries):
@@ -90,7 +119,9 @@ def refresh():
         entry=entries.get(str(pid),{})
         age=age_hours(entry.get('checked_at'),now)
         retry=RETRY_HOURS if entry.get('status')=='unavailable' else RETRY_HOURS*2 if entry.get('status')=='insufficient' else RECHECK_HOURS
-        if age>=retry:
+        if age_hours(entry.get('failed_at'),now) < RETRY_HOURS:
+            continue
+        if entry.get('schema') != 2 or age >= retry:
             due.append((pid,age,number(p.get('discount'))))
     due.sort(key=lambda t:(-t[1],-t[2],t[0]))
     started=time.monotonic()
@@ -100,12 +131,16 @@ def refresh():
             break
         checked=utcnow()
         try:
-            result=summarize(get(API.format(pid)),checked)
+            result=summarize(get(API.format(pid), _deadline=started+BUDGET_SECONDS),checked)
             failures=0
         except Exception as exc:
             print(f'History {pid}: {type(exc).__name__}',flush=True)
-            result={'status':'unavailable'}
-            failures+=1
+            old = entries.get(str(pid), {})
+            failures += 1
+            if old.get('status') == 'ok':
+                entries[str(pid)] = {**old, 'failed_at': checked.isoformat()}
+                continue
+            result = {'status':'unavailable', 'schema':2, 'failed_at':checked.isoformat()}
         entries[str(pid)]={**result,'checked_at':checked.isoformat()}
         save_entries(entries)
     save_entries(entries)
