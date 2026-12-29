@@ -1,5 +1,6 @@
 """Small, bounded pull of Digikala's public 30-day price history."""
 import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import statistics
@@ -11,8 +12,10 @@ ROOT = Path(__file__).parent
 HISTORY_FILE = ROOT / 'docs' / 'price-history.json'
 DEALS_FILE = ROOT / 'docs' / 'deals.json'
 API = 'https://api.digikala.com/v1/product/{}/price-chart/'
-MAX_REQUESTS = 24
-BUDGET_SECONDS = 100
+MAX_REQUESTS = 400
+BUDGET_SECONDS = 600
+WORKERS = 4
+MAX_FAILURES = 8
 RECHECK_HOURS = 30
 RETRY_HOURS = 6
 
@@ -124,25 +127,30 @@ def refresh():
         if entry.get('schema') != 2 or age >= retry:
             due.append((pid,age,number(p.get('discount'))))
     due.sort(key=lambda t:(-t[1],-t[2],t[0]))
-    started=time.monotonic()
+    deadline=time.monotonic()+BUDGET_SECONDS
     failures=0
-    for pid,_,_ in due[:MAX_REQUESTS]:
-        if time.monotonic()-started>=BUDGET_SECONDS or failures>=2:
-            break
-        checked=utcnow()
-        try:
-            result=summarize(get(API.format(pid), _deadline=started+BUDGET_SECONDS),checked)
-            failures=0
-        except Exception as exc:
-            print(f'History {pid}: {type(exc).__name__}',flush=True)
-            old = entries.get(str(pid), {})
-            failures += 1
-            if old.get('status') == 'ok':
-                entries[str(pid)] = {**old, 'failed_at': checked.isoformat()}
-                continue
-            result = {'status':'unavailable', 'schema':2, 'failed_at':checked.isoformat()}
-        entries[str(pid)]={**result,'checked_at':checked.isoformat()}
-        save_entries(entries)
+    queue=[pid for pid,_,_ in due[:MAX_REQUESTS]]
+    fetch=lambda pid: get(API.format(pid), _deadline=deadline)
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for i in range(0,len(queue),WORKERS*4):
+            if time.monotonic()>=deadline-2 or failures>=MAX_FAILURES:
+                break
+            jobs=[(pid,pool.submit(fetch,pid)) for pid in queue[i:i+WORKERS*4]]
+            for pid,job in jobs:
+                checked=utcnow()
+                try:
+                    result=summarize(job.result(),checked)
+                    failures=0
+                except Exception as exc:
+                    print(f'History {pid}: {type(exc).__name__}',flush=True)
+                    old=entries.get(str(pid),{})
+                    failures+=1
+                    if old.get('status')=='ok':
+                        entries[str(pid)]={**old,'failed_at':checked.isoformat()}
+                        continue
+                    result={'status':'unavailable','schema':2,'failed_at':checked.isoformat()}
+                entries[str(pid)]={**result,'checked_at':checked.isoformat()}
+            save_entries(entries)
     save_entries(entries)
     print(f'History cache: {len(entries)} entries; outstanding: {len(due)} before run',flush=True)
 
