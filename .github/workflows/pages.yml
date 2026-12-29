@@ -37,37 +37,28 @@ jobs:
         continue-on-error: true
         run: python price_history.py
       - name: Save snapshot
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/deals.json docs/price-history.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Refresh deals snapshot"
-            git push
-          fi
+        id: snapshot
+        run: bash scripts/save_snapshot.sh
       - run: python build_site.py
+        if: steps.snapshot.outputs.publish == 'true'
       - uses: actions/configure-pages@v5
+        if: steps.snapshot.outputs.publish == 'true'
       - uses: actions/upload-pages-artifact@v3
+        id: upload
+        if: steps.snapshot.outputs.publish == 'true'
         with:
           path: _site
           name: github-pages-${{ github.run_attempt }}
       - name: Wait for artifact
+        if: steps.snapshot.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: github-pages-${{ github.run_attempt }}
-        run: |
-          for i in {1..9}; do
-            ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq ".artifacts[] | select(.name == \\"$ARTIFACT\\" and .expired == false) | .id" 2>/dev/null || true)
-            if [ -n "$ID" ]; then
-              echo "Artifact ready: $ID"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error::Pages artifact is not visible"
-          exit 1
+          EXPECTED_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: python scripts/wait_for_artifact.py
       - name: Deploy
         id: deployment
+        if: steps.snapshot.outputs.publish == 'true'
         continue-on-error: true
         uses: actions/deploy-pages@v4
         with:

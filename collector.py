@@ -25,7 +25,7 @@ def get(url, _deadline=None, **params):
             raise TimeoutError('Request budget exhausted')
         time.sleep(1)
         try:
-            with OPENER.open(req, timeout=min(9, max(1, remaining-1))) as r:
+            with OPENER.open(req, timeout=min(15, max(1, remaining-1))) as r:
                 obj = json.load(r)
             if not isinstance(obj, dict) or obj.get('status', 200) != 200 or 'data' not in obj:
                 raise ValueError('Unexpected API response')
@@ -63,7 +63,7 @@ def card(p, minimum):
     price=p.get('price') or (p.get('default_variant') or {}).get('price') or {}
     discount=number(price.get('discount_percent'))
     now=number(price.get('selling_price')); old=number(price.get('rrp_price')); pid=number(p.get('id'))
-    if p.get('status')!='marketable' or p.get('show_add_to_cart') is False or not (pid and now>0 and old>now and minimum<=discount<=100): return None
+    if p.get('status')!='marketable' or p.get('show_add_to_cart') is False or not (pid>0 and now>=10 and old>now and minimum<=discount<=100): return None
     if price.get('is_incredible') is False: return None
     img=p.get('image') or (p.get('images') or {}).get('main') or ''
     if isinstance(img,dict): img=img.get('url') or ''
@@ -116,19 +116,25 @@ def scan(minimum, fetch=get, previous=None):
             params = {'no_widgets': 1, 'page': page, 'sort': 26}
             if category:
                 params['category_ids'] = category
-            d = listing(call(BASE, deadline, **params))
-            pager, products = d['pager'], rows(d)
-            current = number(pager.get('current_page'))
-            total = number(pager.get('total_pages'))
-            items = number(pager.get('total_items'))
-            slots = number(pager.get('total_slots')) or 20
-
-            if current != page or total < 0 or (not products and items > 0):
-                raise ValueError('Incomplete page ' + str(page))
-
-            ids = [number(p.get('id')) for p in products]
-            if any(x <= 0 for x in ids) or len(set(ids)) != len(ids) or seen.intersection(ids):
-                raise ValueError('Duplicate or invalid product IDs')
+            # Live listings can shift between page requests. Re-read the same
+            # page before abandoning an otherwise healthy scan.
+            for page_attempt in range(3):
+                d = listing(call(BASE, deadline, **params))
+                pager, products = d['pager'], rows(d)
+                if any(not str(pager.get(k)).isdigit() for k in ('current_page', 'total_pages', 'total_items')):
+                    raise ValueError('Missing or invalid pagination metadata')
+                current = number(pager.get('current_page'))
+                total = number(pager.get('total_pages'))
+                items = number(pager.get('total_items'))
+                slots = number(pager.get('total_slots')) or 20
+                ids = [number(p.get('id')) for p in products]
+                valid_page = current == page and total >= 0 and not (not products and items > 0)
+                valid_ids = all(x > 0 for x in ids) and len(set(ids)) == len(ids) and not seen.intersection(ids)
+                if valid_page and valid_ids:
+                    break
+                print(f'Retrying inconsistent page {page}, attempt {page_attempt+1}/3', flush=True)
+            else:
+                raise ValueError(f'Incomplete or overlapping page {page} after 3 attempts')
             seen.update(ids)
             pages += 1
             collect(products, title, enrich)
@@ -157,7 +163,7 @@ def scan(minimum, fetch=get, previous=None):
                 (c.get('max_discount') is None or number(c['max_discount']) >= minimum)]
 
     try:
-        capped = walk(time.monotonic()+180)
+        capped = walk(time.monotonic()+240)
     except Exception as exc:
         critical.append('Main listing: ' + str(exc))
         capped = None
@@ -171,20 +177,9 @@ def scan(minimum, fetch=get, previous=None):
         except Exception as exc:
             critical.append('Category coverage: ' + str(exc))
 
-    # Categorization is optional when main coverage is complete.
-    elif capped is False and any(x['category'] == 'سایر' for x in found.values()):
-        deadline = time.monotonic()+45
-        try:
-            for c in categories(deadline):
-                if not any(x['category'] == 'سایر' for x in found.values()):
-                    break
-                walk(deadline, number(c['id']), str(c.get('title') or c['id']), True)
-        except Exception as exc:
-            warnings.append('Category enrichment: ' + str(exc))
-
     if not critical:
-        deadline = time.monotonic()+45
         for shelf in SHELVES:
+            deadline = time.monotonic()+12
             try:
                 data = call(BASE, deadline, carousel=shelf)
                 products = data['data']['products']
@@ -193,6 +188,17 @@ def scan(minimum, fetch=get, previous=None):
                 collect(products)
             except Exception as exc:
                 warnings.append(shelf + ': ' + str(exc))
+
+    # Categorization is optional when main coverage is complete.
+    if capped is False and not critical and any(x['category'] == 'سایر' for x in found.values()):
+        deadline = time.monotonic()+45
+        try:
+            for c in categories(deadline):
+                if not any(x['category'] == 'سایر' for x in found.values()):
+                    break
+                walk(deadline, number(c['id']), str(c.get('title') or c['id']), True)
+        except Exception as exc:
+            warnings.append('Category enrichment: ' + str(exc))
 
     return sorted(found.values(), key=lambda x: (-x['discount'], x['now'])), len(inspected), pages, critical, warnings
 
@@ -204,12 +210,12 @@ def choose_snapshot(previous, items, inspected, pages, critical, warnings, stamp
     if not items and previous.get('items'):
         critical = [*critical, 'Unexpected empty result']
 
-    if critical and healthy:
+    if critical and (healthy or previous.get('items')):
         return {
             **previous,
             'status': 'stale',
             'attempted_at': stamp,
-            'error': 'دریافت جدید ناقص بود؛ آخرین فهرست سالم نمایش داده می‌شود.'
+            'error': 'دریافت جدید ناقص بود؛ آخرین فهرست ثبت‌شده نمایش داده می‌شود و ممکن است قدیمی باشد.'
         }
 
     return {
