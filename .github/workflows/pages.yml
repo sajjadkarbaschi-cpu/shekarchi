@@ -2,7 +2,7 @@ name: Refresh and publish deals
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '30 2,14 * * *'
   push:
     branches: [main]
     paths-ignore:
