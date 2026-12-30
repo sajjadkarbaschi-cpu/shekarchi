@@ -13,11 +13,11 @@ HISTORY_FILE = ROOT / 'docs' / 'price-history.json'
 DEALS_FILE = ROOT / 'docs' / 'deals.json'
 API = 'https://api.digikala.com/v1/product/{}/price-chart/'
 MAX_REQUESTS = 400
-BUDGET_SECONDS = 210
+BUDGET_SECONDS = 420
 WORKERS = 6
 MAX_FAILURES = 8
 RECHECK_HOURS = 30
-RETRY_HOURS = 6
+RETRY_HOURS = 1
 
 def utcnow():
     return dt.datetime.now(dt.timezone.utc)
