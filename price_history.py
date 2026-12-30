@@ -13,9 +13,9 @@ HISTORY_FILE = ROOT / 'docs' / 'price-history.json'
 DEALS_FILE = ROOT / 'docs' / 'deals.json'
 API = 'https://api.digikala.com/v1/product/{}/price-chart/'
 MAX_REQUESTS = 400
-BUDGET_SECONDS = 420
+BUDGET_SECONDS = 1080
 WORKERS = 6
-MAX_FAILURES = 8
+MAX_FAILURES = 40
 RECHECK_HOURS = 30
 RETRY_HOURS = 1
 
